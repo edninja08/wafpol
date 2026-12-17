@@ -1,0 +1,102 @@
+// ODH WAF re-creation lab - Log Analytics queries (resource-specific tables)
+// Workspace: law-<prefix>. Logs usually land a few minutes after the traffic.
+// For a workspace that still uses the legacy AzureDiagnostics table, see the last query.
+
+// ---------------------------------------------------------------------------
+// Q1. Per app: rule matches vs. requests over the anomaly threshold
+//     (OverThreshold = would be blocked in Prevention; Blocked = actually blocked)
+AGWFirewallLogs
+| where TimeGenerated > ago(4h)
+| summarize RuleMatches   = countif(Action == "Matched"),
+            OverThreshold = dcountif(TransactionId, Action in ("Detected", "Blocked")
+                                     and (RuleId == "949110" or Message has "Anomaly Score Exceeded")),
+            Blocked       = dcountif(TransactionId, Action == "Blocked")
+          by Hostname, PolicyScope, PolicyScopeName, RuleSetVersion
+| order by Hostname asc
+
+// ---------------------------------------------------------------------------
+// Q2. Requests that crossed the threshold: which rules contributed, per app
+let window = ago(4h);
+let overThreshold = AGWFirewallLogs
+    | where TimeGenerated > window
+    | where Action in ("Detected", "Blocked")
+    | where RuleId == "949110" or Message has "Anomaly Score Exceeded"
+    | distinct TransactionId;
+AGWFirewallLogs
+| where TimeGenerated > window and Action == "Matched"
+| where TransactionId in (overThreshold)
+| summarize Requests = dcount(TransactionId), Hits = count(),
+            SampleUri = take_any(RequestUri), SampleMatch = take_any(DetailedData)
+          by Hostname, RuleSetVersion, RuleId, ParanoiaLevel, Message
+| order by Hostname asc, Requests desc
+
+// ---------------------------------------------------------------------------
+// Q3. Exclusion candidates: which request field matched which rule, per app,
+//     plus a sample request (method, status, URI, payload, UA, IPs) so you can
+//     tell legitimate traffic (false positives) from real attacks at a glance.
+//     DetailedData normally reads "{... found within [ARGS:comments:...]}".
+//     ARGS:x -> RequestArgValues 'x' | REQUEST_COOKIES:x -> RequestCookieValues 'x'
+//     REQUEST_HEADERS:x -> RequestHeaderValues 'x' | *_NAMES -> the matching *Keys variable
+let window = ago(4h);
+AGWFirewallLogs
+| where TimeGenerated > window and Action == "Matched"
+| extend MatchedField = extract(@"found within \[?((?:ARGS(?:_GET|_POST)?(?:_NAMES)?|REQUEST_(?:HEADERS|COOKIES)(?:_NAMES)?|FILES(?:_NAMES)?):[^:\]\s]+|[A-Z_]+):", 1, DetailedData)
+| join kind=leftouter (
+    AGWAccessLogs
+    | where TimeGenerated > window
+    | project TransactionId, HttpMethod, HttpStatus, UserAgent
+  ) on TransactionId
+| summarize Requests = dcount(TransactionId),
+            DistinctIPs = dcount(ClientIp),
+            (LastSeen, Method, Status, SampleUri, SamplePayload, RuleMessage, SampleUA, SampleTxId) =
+              arg_max(TimeGenerated, HttpMethod, HttpStatus, RequestUri, DetailedData, Message, UserAgent, TransactionId)
+          by Hostname, RuleSetVersion, RuleId, ParanoiaLevel, MatchedField
+| project Hostname, RuleSetVersion, ParanoiaLevel, RuleId, MatchedField,
+          Method, Status, Requests, DistinctIPs, SampleUri, SamplePayload, RuleMessage, SampleUA, SampleTxId
+| order by Hostname asc, ParanoiaLevel asc, Requests desc
+
+// ---------------------------------------------------------------------------
+// Q4. Same traffic, old vs. new: matches by rule set version and paranoia level
+AGWFirewallLogs
+| where TimeGenerated > ago(4h) and Action == "Matched"
+| summarize Matches = count(), Requests = dcount(TransactionId)
+          by Hostname, RuleSetVersion, ParanoiaLevel
+| order by Hostname asc, RuleSetVersion asc, ParanoiaLevel asc
+
+// ---------------------------------------------------------------------------
+// Q5. Custom rule hits (custom rules log under the rule name).
+//     In Detection a custom Block rule only logs; in Prevention it blocks.
+AGWFirewallLogs
+| where TimeGenerated > ago(4h)
+| where RuleId == "BlockScannerUA" or Message has "BlockScannerUA"
+| project TimeGenerated, Hostname, PolicyScopeName, Action, RuleId, RequestUri, ClientIp
+
+// ---------------------------------------------------------------------------
+// Q6. Regression after switching to Prevention: status codes per listener and WAF mode
+AGWAccessLogs
+| where TimeGenerated > ago(1h)
+| summarize Requests = count() by ListenerName, Host, WafMode, HttpStatus
+| order by ListenerName asc, HttpStatus asc
+
+// ---------------------------------------------------------------------------
+// Q7. Every detected/blocked request with its listener, status code and rules
+let window = ago(4h);
+AGWFirewallLogs
+| where TimeGenerated > window and Action in ("Detected", "Blocked")
+| summarize Rules = make_set(RuleId, 20), Actions = make_set(Action) by TransactionId, Hostname, RequestUri
+| join kind=leftouter (
+    AGWAccessLogs
+    | where TimeGenerated > window
+    | project TransactionId, ListenerName, HttpStatus, WafMode
+  ) on TransactionId
+| project Hostname, ListenerName, WafMode, HttpStatus, RequestUri, Actions, Rules
+
+// ---------------------------------------------------------------------------
+// Q8. Same as Q1 for a workspace on the legacy AzureDiagnostics table
+AzureDiagnostics
+| where TimeGenerated > ago(4h)
+| where ResourceProvider == "MICROSOFT.NETWORK" and Category == "ApplicationGatewayFirewallLog"
+| summarize RuleMatches   = countif(action_s == "Matched"),
+            OverThreshold = dcountif(transactionId_g, action_s in ("Detected", "Blocked") and ruleId_s == "949110")
+          by hostname_s
+| order by hostname_s asc
