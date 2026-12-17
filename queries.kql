@@ -1,6 +1,6 @@
 // ODH WAF re-creation lab - Log Analytics queries (resource-specific tables)
 // Workspace: law-<prefix>. Logs usually land a few minutes after the traffic.
-// For a workspace that still uses the legacy AzureDiagnostics table, see the last query.
+// For workspaces using AzureDiagnostics, run Q8-Q11 one at a time instead.
 
 // ---------------------------------------------------------------------------
 // Q1. Per app: rule matches vs. requests over the anomaly threshold
@@ -92,11 +92,97 @@ AGWFirewallLogs
 | project Hostname, ListenerName, WafMode, HttpStatus, RequestUri, Actions, Rules
 
 // ---------------------------------------------------------------------------
-// Q8. Same as Q1 for a workspace on the legacy AzureDiagnostics table
+// Q8. AzureDiagnostics: WAF matches and anomaly-threshold requests by host and policy.
+//     Counts of requests exclude events without a transaction ID. Matches count events.
 AzureDiagnostics
-| where TimeGenerated > ago(4h)
-| where ResourceProvider == "MICROSOFT.NETWORK" and Category == "ApplicationGatewayFirewallLog"
-| summarize RuleMatches   = countif(action_s == "Matched"),
-            OverThreshold = dcountif(transactionId_g, action_s in ("Detected", "Blocked") and ruleId_s == "949110")
-          by hostname_s
-| order by hostname_s asc
+| where TimeGenerated > ago(7d)
+| where ResourceProvider =~ "MICROSOFT.NETWORK" and Category == "ApplicationGatewayFirewallLog"
+| extend GatewayId = tolower(_ResourceId),
+     Hostname = tolower(tostring(column_ifexists("hostname_s", ""))),
+     PolicyScope = tostring(column_ifexists("policyScope_s", "")),
+     PolicyScopeName = tostring(column_ifexists("policyScopeName_s", "")),
+     RuleSetVersion = tostring(column_ifexists("ruleSetVersion_s", "")),
+     WafAction = tostring(column_ifexists("action_s", "")),
+     RuleId = tostring(column_ifexists("ruleId_s", "")),
+     RuleMessage = coalesce(tostring(column_ifexists("message_s", "")), tostring(column_ifexists("Message", ""))),
+     TransactionId = replace_string(tolower(coalesce(tostring(column_ifexists("transactionId_g", "")), tostring(column_ifexists("transactionId_s", "")))), "-", "")
+| summarize RuleMatches = countif(WafAction =~ "Matched"),
+      ThresholdEvents = countif(WafAction in~ ("Detected", "Blocked")
+                    and (RuleId == "949110" or RuleMessage contains "Anomaly Score Exceeded")),
+      BlockEvents = countif(WafAction =~ "Blocked")
+      by GatewayId, Hostname, PolicyScope, PolicyScopeName, RuleSetVersion, TransactionId
+| summarize RuleMatches = sum(RuleMatches),
+      OverThreshold = countif(isnotempty(TransactionId) and ThresholdEvents > 0),
+      Blocked = countif(isnotempty(TransactionId) and BlockEvents > 0)
+      by GatewayId, Hostname, PolicyScope, PolicyScopeName, RuleSetVersion
+| order by OverThreshold desc, RuleMatches desc
+
+// ---------------------------------------------------------------------------
+// Q9. AzureDiagnostics: check whether access and firewall events are arriving.
+//     Firewall logs are event-driven; no rows is not proof that logging is off.
+AzureDiagnostics
+| where TimeGenerated > ago(7d)
+| where ResourceProvider =~ "MICROSOFT.NETWORK"
+| where Category in ("ApplicationGatewayAccessLog", "ApplicationGatewayFirewallLog")
+| summarize Rows = count(), LastEvent = max(TimeGenerated) by GatewayId = tolower(_ResourceId), Category
+| order by GatewayId asc, Category asc
+
+// ---------------------------------------------------------------------------
+// Q10. AzureDiagnostics: rank traffic volume independently of WAF matches.
+//      If apps share a hostname and listener, map their paths to apps separately.
+AzureDiagnostics
+| where TimeGenerated > ago(7d)
+| where ResourceProvider =~ "MICROSOFT.NETWORK" and Category == "ApplicationGatewayAccessLog"
+| extend Hostname = tolower(coalesce(tostring(column_ifexists("originalHost_s", "")), tostring(column_ifexists("host_s", "")))),
+     ListenerName = tostring(column_ifexists("listenerName_s", ""))
+| summarize Requests = count() by GatewayId = tolower(_ResourceId), Hostname, ListenerName
+| order by Requests desc
+
+// ---------------------------------------------------------------------------
+// Q11. AzureDiagnostics: inspect matched requests with WAF and access log context.
+//      Set targetGateway and targetHost to narrow the results. An empty ThresholdActions
+//      means no threshold event was correlated. MatchedData is a logged excerpt, not the
+//      full request, and may contain sensitive data. Review it in the client's workspace.
+let window = ago(7d);
+let targetGateway = "";
+let targetHost = "";
+let gatewayLogs = AzureDiagnostics
+  | where TimeGenerated > window and ResourceProvider =~ "MICROSOFT.NETWORK"
+  | where Category in ("ApplicationGatewayAccessLog", "ApplicationGatewayFirewallLog")
+  | where isempty(targetGateway) or _ResourceId =~ targetGateway
+  | extend GatewayId = tolower(_ResourceId),
+       TransactionId = replace_string(tolower(coalesce(tostring(column_ifexists("transactionId_g", "")), tostring(column_ifexists("transactionId_s", "")))), "-", "");
+let firewall = gatewayLogs
+  | where Category == "ApplicationGatewayFirewallLog"
+  | extend Hostname = tolower(tostring(column_ifexists("hostname_s", ""))),
+       WafAction = tostring(column_ifexists("action_s", "")),
+       RuleId = tostring(column_ifexists("ruleId_s", "")),
+       RuleMessage = coalesce(tostring(column_ifexists("message_s", "")), tostring(column_ifexists("Message", "")));
+let thresholds = firewall
+  | where isnotempty(TransactionId) and WafAction in~ ("Detected", "Blocked")
+  | where RuleId == "949110" or RuleMessage contains "Anomaly Score Exceeded"
+  | summarize ThresholdActions = make_set(WafAction) by GatewayId, TransactionId;
+let access = gatewayLogs
+  | where Category == "ApplicationGatewayAccessLog" and isnotempty(TransactionId)
+  | project GatewayId, TransactionId, AccessTime = TimeGenerated,
+        ListenerName = tostring(column_ifexists("listenerName_s", "")),
+        HttpMethod = tostring(column_ifexists("httpMethod_s", "")),
+        HttpStatus = toint(coalesce(tostring(column_ifexists("httpStatus_d", "")), tostring(column_ifexists("httpStatus_s", "")))),
+        AccessUri = coalesce(tostring(column_ifexists("originalRequestUriWithArgs_s", "")), tostring(column_ifexists("requestUri_s", "")))
+  | summarize arg_max(AccessTime, *) by GatewayId, TransactionId;
+firewall
+| where WafAction =~ "Matched" and (isempty(targetHost) or Hostname =~ targetHost)
+| extend WafUri = tostring(column_ifexists("requestUri_s", "")),
+     MatchedData = tostring(column_ifexists("details_data_s", "")),
+     MatchDetail = tostring(column_ifexists("details_message_s", "")),
+     RuleSetVersion = tostring(column_ifexists("ruleSetVersion_s", "")),
+     ParanoiaLevel = coalesce(tostring(column_ifexists("paranoiaLevel_s", "")), tostring(column_ifexists("paranoiaLevel_d", "")))
+| extend MatchedField = coalesce(
+  extract(@"found within\s+\[?((?:ARGS(?:_GET|_POST)?(?:_NAMES)?|REQUEST_(?:HEADERS|COOKIES)(?:_NAMES)?|FILES(?:_NAMES)?):[^:\]\s]+|[A-Z_]+):", 1, MatchedData),
+  extract(@"\bat\s+([A-Z_]+(?::[^:\]\s]+)?)", 1, MatchDetail))
+| join kind=leftouter thresholds on GatewayId, TransactionId
+| join kind=leftouter access on GatewayId, TransactionId
+| project TimeGenerated, GatewayId, Hostname, ListenerName, RuleSetVersion, ParanoiaLevel,
+      HttpMethod, HttpStatus, RequestUri = coalesce(AccessUri, WafUri),
+      RuleId, RuleMessage, MatchedField, MatchedData, MatchDetail, ThresholdActions, TransactionId
+| top 200 by TimeGenerated desc
